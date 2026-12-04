@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import ReactNativeBlobUtil from 'react-native-blob-util';
 
 import { FileViewerError, toFileViewerError } from './errors';
@@ -80,13 +81,84 @@ const BASE_36 = 36;
 const STALL_TIMEOUT_MS = 30000;
 const STALL_TIMEOUT_WITH_SAVED_COPY_MS = 10000;
 
-let downloadCount = 0;
+const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
-// The cache folder can be emptied by the OS at any time, so copies meant to be
-// there when the network is not live with the app's documents instead.
-const offlineRoot = () => `${ReactNativeBlobUtil.fs.dirs.DocumentDir}/${OFFLINE_FOLDER}`;
+let downloadCount = 0;
+let hasSweptStaleDownloads = false;
+
+const ANDROID_FILES_SUFFIX = '/files';
+const ANDROID_NO_BACKUP_FOLDER = 'no_backup';
+
+/**
+ * The cache folder can be emptied by the OS at any time, so copies meant to be
+ * there when the network is not are kept elsewhere. They are often personal
+ * documents, so that place must also stay out of cloud and device backups:
+ * on Android the app's no-backup folder, which sits beside its files folder;
+ * on iOS a folder under Library that is marked as excluded when it is made.
+ */
+const offlineRoot = () => {
+  const { DocumentDir, LibraryDir } = ReactNativeBlobUtil.fs.dirs;
+  if (Platform.OS === 'android' && DocumentDir.endsWith(ANDROID_FILES_SUFFIX)) {
+    const dataDir = DocumentDir.slice(0, -ANDROID_FILES_SUFFIX.length);
+    return `${dataDir}/${ANDROID_NO_BACKUP_FOLDER}/${OFFLINE_FOLDER}`;
+  }
+  return `${LibraryDir || DocumentDir}/${OFFLINE_FOLDER}`;
+};
+
+const excludeFromBackup = async (folder: string) => {
+  if (Platform.OS === 'ios') {
+    await ReactNativeBlobUtil.ios.excludeFromBackupKey(folder);
+  }
+};
 
 const cacheRoot = () => `${ReactNativeBlobUtil.fs.dirs.CacheDir}/${CACHE_FOLDER}`;
+
+const newDownloadFolder = () => {
+  downloadCount += 1;
+  return `${cacheRoot()}/${Date.now().toString(BASE_36)}-${downloadCount}`;
+};
+
+/**
+ * A viewer deletes its download when it closes, but an app that is killed
+ * while a file is open never gets that far, and a file handed to another app
+ * is kept on purpose. Each download folder is named with the time it was made,
+ * so the ones from a day or more ago can be told apart and removed.
+ */
+const sweepStaleDownloads = async () => {
+  const names = await ReactNativeBlobUtil.fs.ls(cacheRoot());
+  const cutoff = Date.now() - STALE_AFTER_MS;
+  const stale = names.filter((name) => {
+    const createdAt = parseInt(name.split('-')[0], BASE_36);
+    return Number.isFinite(createdAt) && createdAt < cutoff;
+  });
+  await Promise.all(stale.map((name) => ReactNativeBlobUtil.fs.unlink(`${cacheRoot()}/${name}`)));
+};
+
+const sweepStaleDownloadsOnce = () => {
+  if (hasSweptStaleDownloads) {
+    return;
+  }
+  hasSweptStaleDownloads = true;
+  // Not awaited: tidying up must neither delay nor fail the download that
+  // triggered it. There is nothing to sweep before the first download ever.
+  sweepStaleDownloads().catch(() => undefined);
+};
+
+/**
+ * Android lets another app read only what sits in the app's cache or files
+ * folder, and offline copies are deliberately kept in neither. Such a file is
+ * copied into the cache folder first; any other file is returned as it is.
+ */
+export const toShareableFile = async (file: LocalFile): Promise<LocalFile> => {
+  if (Platform.OS !== 'android' || !file.path.startsWith(`${offlineRoot()}/`)) {
+    return file;
+  }
+  const folder = newDownloadFolder();
+  const path = `${folder}/${file.path.slice(file.path.lastIndexOf('/') + 1)}`;
+  await ReactNativeBlobUtil.fs.mkdir(folder);
+  await ReactNativeBlobUtil.fs.cp(file.path, path);
+  return { ...file, path, uri: toFileUri(path), isTemporary: true };
+};
 
 const isHttpsUrl = (uri: string) => /^https:\/\//i.test(uri);
 
@@ -158,8 +230,8 @@ const download = async (
   options: PrepareOptions,
   stallTimeoutMs = STALL_TIMEOUT_MS,
 ): Promise<LocalFile> => {
-  downloadCount += 1;
-  const folder = `${cacheRoot()}/${Date.now().toString(BASE_36)}-${downloadCount}`;
+  sweepStaleDownloadsOnce();
+  const folder = newDownloadFolder();
   const downloadPath = `${folder}/${DOWNLOAD_NAME}`;
 
   const task = ReactNativeBlobUtil.config({ path: downloadPath }).fetch(
@@ -320,6 +392,7 @@ const saveForOffline = async (file: LocalFile, key: string): Promise<LocalFile> 
   // The older copy goes first; there may be none, which is not a failure.
   await ReactNativeBlobUtil.fs.unlink(folder).catch(() => undefined);
   await ReactNativeBlobUtil.fs.mkdir(folder);
+  await excludeFromBackup(offlineRoot());
   await ReactNativeBlobUtil.fs.mv(file.path, path);
   await ReactNativeBlobUtil.fs.writeFile(`${folder}/${META_NAME}`, JSON.stringify(meta), 'utf8');
   // The download's own folder is empty now; leaving it behind costs nothing if this fails.

@@ -15,7 +15,8 @@ jest.mock('react-native-blob-util', () => {
       fetchMock: fetch,
       config: jest.fn(() => ({ fetch })),
       fs: {
-        dirs: { CacheDir: '/cache' },
+        dirs: { CacheDir: '/cache', DocumentDir: '/data/files', LibraryDir: '/Library' },
+        ls: jest.fn(() => Promise.resolve([])),
         mv: jest.fn(() => Promise.resolve()),
         unlink: jest.fn(() => Promise.resolve()),
         stat: jest.fn(() => Promise.resolve({ size: 12 })),

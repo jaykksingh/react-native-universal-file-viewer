@@ -1,7 +1,7 @@
 import { errorCodes, viewDocument } from '@react-native-documents/viewer';
 
 import { FileViewerError } from './errors';
-import { prepareFile } from './files';
+import { prepareFile, toShareableFile } from './files';
 import type { FileSource, LocalFile, PrepareOptions } from './files';
 
 export type OpenOptions = {
@@ -18,8 +18,9 @@ const hasCode = (error: unknown, code: string) =>
  */
 export const openLocalFile = async (file: LocalFile, options: OpenOptions = {}): Promise<void> => {
   try {
+    const shared = await toShareableFile(file);
     await viewDocument({
-      uri: file.uri,
+      uri: shared.uri,
       mimeType: file.mimeType,
       headerTitle: options.title ?? file.fileName,
     });

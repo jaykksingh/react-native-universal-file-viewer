@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import ReactNativeBlobUtil from 'react-native-blob-util';
 
 import {
@@ -7,6 +8,7 @@ import {
   getOfflineFile,
   prepareFile,
   removeOfflineFile,
+  toShareableFile,
 } from '../files';
 
 jest.mock('react-native-blob-util', () => {
@@ -17,14 +19,17 @@ jest.mock('react-native-blob-util', () => {
       fetchMock: fetch,
       config: jest.fn(() => ({ fetch })),
       fs: {
-        dirs: { CacheDir: '/cache', DocumentDir: '/documents' },
+        dirs: { CacheDir: '/data/app/cache', DocumentDir: '/data/app/files', LibraryDir: '/ios/Library' },
         mv: jest.fn(() => Promise.resolve()),
         unlink: jest.fn(() => Promise.resolve()),
         mkdir: jest.fn(() => Promise.resolve()),
         writeFile: jest.fn(),
         readFile: jest.fn(),
         exists: jest.fn(),
+        ls: jest.fn(() => Promise.resolve([])),
+        cp: jest.fn(() => Promise.resolve()),
       },
+      ios: { excludeFromBackupKey: jest.fn(() => Promise.resolve()) },
     },
   };
 });
@@ -39,7 +44,14 @@ const blobUtil = ReactNativeBlobUtil as unknown as {
     writeFile: jest.Mock;
     readFile: jest.Mock;
     exists: jest.Mock;
+    ls: jest.Mock;
+    cp: jest.Mock;
   };
+  ios: { excludeFromBackupKey: jest.Mock };
+};
+
+const setPlatform = (os: 'ios' | 'android') => {
+  Object.defineProperty(Platform, 'OS', { configurable: true, get: () => os });
 };
 
 // A stand-in for the disk, so what one call saves the next one can find.
@@ -65,6 +77,7 @@ const answer = (status: number, headers: Record<string, string> = {}) => {
 beforeEach(() => {
   jest.clearAllMocks();
   disk.clear();
+  setPlatform('android');
   blobUtil.fs.writeFile.mockImplementation((path: string, content: string) => {
     disk.set(path, content);
     return Promise.resolve();
@@ -101,7 +114,7 @@ describe('prepareFile with a remote link', () => {
       'https://example.com/docs/Offer%20Letter.pdf?sig=1',
       headers,
     );
-    expect(file.path).toMatch(/^\/cache\/universal-file-viewer\/[^/]+\/Offer_Letter\.pdf$/);
+    expect(file.path).toMatch(/^\/data\/app\/cache\/universal-file-viewer\/[^/]+\/Offer_Letter\.pdf$/);
     expect(file.uri).toBe(`file://${file.path}`);
     expect(file).toMatchObject({
       fileName: 'Offer Letter.pdf',
@@ -143,7 +156,7 @@ describe('prepareFile with a remote link', () => {
 
     const file = await prepareFile('https://example.com/a', { fileName: '../../shared_prefs/x.pdf' });
 
-    expect(file.path).toMatch(/^\/cache\/universal-file-viewer\/[^/]+\/[^/]+\.pdf$/);
+    expect(file.path).toMatch(/^\/data\/app\/cache\/universal-file-viewer\/[^/]+\/[^/]+\.pdf$/);
   });
 
   it('fails on a non-2xx answer and removes the error page it saved', async () => {
@@ -154,7 +167,7 @@ describe('prepareFile with a remote link', () => {
       status: 404,
     });
     expect(blobUtil.fs.unlink).toHaveBeenCalledWith(
-      expect.stringMatching(/^\/cache\/universal-file-viewer\/[^/]+$/),
+      expect.stringMatching(/^\/data\/app\/cache\/universal-file-viewer\/[^/]+$/),
     );
     expect(blobUtil.fs.mv).not.toHaveBeenCalled();
   });
@@ -221,17 +234,17 @@ describe('cleaning up', () => {
     expect(blobUtil.fs.unlink).not.toHaveBeenCalled();
 
     await deleteTemporaryFile({
-      path: '/cache/universal-file-viewer/abc-1/a.pdf',
-      uri: 'file:///cache/universal-file-viewer/abc-1/a.pdf',
+      path: '/data/app/cache/universal-file-viewer/abc-1/a.pdf',
+      uri: 'file:///data/app/cache/universal-file-viewer/abc-1/a.pdf',
       fileName: 'a.pdf',
       extension: 'pdf',
       isTemporary: true,
       isSavedCopy: false,
     });
-    expect(blobUtil.fs.unlink).toHaveBeenCalledWith('/cache/universal-file-viewer/abc-1');
+    expect(blobUtil.fs.unlink).toHaveBeenCalledWith('/data/app/cache/universal-file-viewer/abc-1');
 
     await clearCache();
-    expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith('/cache/universal-file-viewer');
+    expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith('/data/app/cache/universal-file-viewer');
   });
 });
 
@@ -242,10 +255,10 @@ describe('offline copies', () => {
     answer(200, { 'Content-Type': 'application/pdf' });
     const fresh = await prepareFile(link, { offline: true });
 
-    expect(fresh.path).toMatch(/^\/documents\/universal-file-viewer-offline\/[0-9a-f]+\/policy\.pdf$/);
+    expect(fresh.path).toMatch(/^\/data\/app\/no_backup\/universal-file-viewer-offline\/[0-9a-f]+\/policy\.pdf$/);
     expect(fresh).toMatchObject({ isTemporary: false, isSavedCopy: false });
     expect(blobUtil.fs.mv).toHaveBeenLastCalledWith(
-      expect.stringMatching(/^\/cache\/universal-file-viewer\/[^/]+\/policy\.pdf$/),
+      expect.stringMatching(/^\/data\/app\/cache\/universal-file-viewer\/[^/]+\/policy\.pdf$/),
       fresh.path,
     );
 
@@ -315,11 +328,11 @@ describe('offline copies', () => {
   it('removes one copy or all of them', async () => {
     await removeOfflineFile(link);
     expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith(
-      expect.stringMatching(/^\/documents\/universal-file-viewer-offline\/[0-9a-f]+$/),
+      expect.stringMatching(/^\/data\/app\/no_backup\/universal-file-viewer-offline\/[0-9a-f]+$/),
     );
 
     await clearOfflineFiles();
-    expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith('/documents/universal-file-viewer-offline');
+    expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith('/data/app/no_backup/universal-file-viewer-offline');
   });
 });
 
@@ -375,5 +388,62 @@ describe('a download that never answers', () => {
     await jest.advanceTimersByTimeAsync(25000);
 
     expect(task.cancel).not.toHaveBeenCalled();
+  });
+});
+
+describe('where offline copies are kept', () => {
+  const link = 'https://example.com/docs/policy.pdf';
+
+  it('uses a folder under Library on iOS and marks it as excluded from backups', async () => {
+    setPlatform('ios');
+    answer(200, { 'Content-Type': 'application/pdf' });
+
+    const file = await prepareFile(link, { offline: true });
+
+    expect(file.path).toMatch(/^\/ios\/Library\/universal-file-viewer-offline\//);
+    expect(blobUtil.ios.excludeFromBackupKey).toHaveBeenCalledWith(
+      '/ios/Library/universal-file-viewer-offline',
+    );
+  });
+
+  it('copies an offline file into the cache before another Android app is given it', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    const saved = await prepareFile(link, { offline: true });
+
+    const shared = await toShareableFile(saved);
+
+    expect(shared.path).toMatch(/^\/data\/app\/cache\/universal-file-viewer\/[^/]+\/policy\.pdf$/);
+    expect(blobUtil.fs.cp).toHaveBeenCalledWith(saved.path, shared.path);
+    expect(shared.isTemporary).toBe(true);
+  });
+
+  it('shares any other file as it is', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    const plain = await prepareFile(link);
+
+    expect(await toShareableFile(plain)).toBe(plain);
+    expect(blobUtil.fs.cp).not.toHaveBeenCalled();
+  });
+});
+
+describe('downloads left behind by an earlier run', () => {
+  it('are removed once they are a day old, and only then', async () => {
+    const now = Date.now();
+    const old = `${(now - 25 * 60 * 60 * 1000).toString(36)}-1`;
+    const recent = `${(now - 60 * 1000).toString(36)}-2`;
+    let sweep: (typeof import('../files'))['prepareFile'] = prepareFile;
+    jest.isolateModules(() => {
+      sweep = require('../files').prepareFile;
+    });
+    blobUtil.fs.ls.mockResolvedValueOnce([old, recent, 'not-a-download']);
+    answer(200, { 'Content-Type': 'application/pdf' });
+
+    await sweep('https://example.com/a.pdf');
+    await Promise.resolve();
+
+    expect(blobUtil.fs.unlink).toHaveBeenCalledWith(`/data/app/cache/universal-file-viewer/${old}`);
+    expect(blobUtil.fs.unlink).not.toHaveBeenCalledWith(
+      `/data/app/cache/universal-file-viewer/${recent}`,
+    );
   });
 });

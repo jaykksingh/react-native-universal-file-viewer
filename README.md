@@ -103,9 +103,10 @@ await prepareFile(url, { offline: true });
   the document was removed or access was withdrawn.
 - If the server stays silent for 10 seconds (`offline.timeoutMs`), the saved
   copy is shown. Some devices never fail a download when there is no network.
-- Saved copies live in the app's private documents folder until you remove
-  them. Call `clearOfflineFiles()` on sign-out so one user's documents are not
-  left for the next.
+- Saved copies stay in the app's private storage until you remove them, and
+  are kept out of device and cloud backups (the no-backup folder on Android, a
+  folder excluded from backup on iOS). Call `clearOfflineFiles()` on sign-out
+  so one user's documents are not left for the next.
 
 ## `<FileViewer>` props
 
@@ -165,8 +166,8 @@ a link such as `/download.aspx?id=3` falls through to the server's answer.
 - The web view shows only the local file and does not follow links out of it.
 - Files are downloaded to the app's private cache. A file shown in-app is
   deleted when the viewer unmounts. A file handed to another app is kept,
-  because that app reads it afterwards. Call `clearCache()` when you want those
-  gone, for example on sign-out.
+  because that app reads it afterwards. Anything left in that cache is removed
+  once it is a day old, and `clearCache()` removes it at once.
 
 ## Limits
 
