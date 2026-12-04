@@ -76,6 +76,37 @@ try {
 }
 ```
 
+### Offline
+
+```tsx
+<FileViewer source={url} fileName="Policy.pdf" offline />
+```
+
+With `offline`, the file is kept on the device after it is downloaded. The
+next time, a fresh copy is downloaded if the server can be reached; if it
+cannot, the saved copy is shown.
+
+```tsx
+// Signed links change on every visit, so give the document a stable key.
+<FileViewer source={signedUrl} offline={{ key: `payslip-${id}` }} />
+
+// Show the saved copy straight away and skip the network when there is one.
+<FileViewer source={url} offline={{ prefer: 'saved' }} />
+
+// Save a file ahead of time, for example from a "make available offline" button.
+await prepareFile(url, { offline: true });
+```
+
+- `onLoad` receives `file.isSavedCopy`, so the app can tell the user they are
+  looking at a saved copy.
+- If the server answers with an error such as 404, the saved copy is not shown:
+  the document was removed or access was withdrawn.
+- If the server stays silent for 10 seconds (`offline.timeoutMs`), the saved
+  copy is shown. Some devices never fail a download when there is no network.
+- Saved copies live in the app's private documents folder until you remove
+  them. Call `clearOfflineFiles()` on sign-out so one user's documents are not
+  left for the next.
+
 ## `<FileViewer>` props
 
 | Prop | Type | Default | What it does |
@@ -83,6 +114,7 @@ try {
 | `source` | `string \| { uri, headers? }` | required | An https link, a `file://` or `content://` uri, or an absolute path. |
 | `fileName` | `string` | from the link | Name of the file. Its extension, if it has one, tells the type. |
 | `mimeType` | `string` | detected | Overrides type detection. |
+| `offline` | `boolean \| { key?, prefer?, timeoutMs? }` | `false` | Keep a copy for use with no network. See Offline above. |
 | `autoOpenExternally` | `boolean` | `true` | Open files with no in-app preview in the default app straight away. When `false`, the user taps a button. |
 | `labels` | `Partial<FileViewerLabels>` | English | Replace any built-in text, for example to translate it. |
 | `accentColor` | `string` | `#2563EB` | Colour of buttons and spinners. |
@@ -100,7 +132,10 @@ try {
 | `prepareFile(source, options?)` | Downloads if needed and returns a `LocalFile` (`path`, `uri`, `fileName`, `extension`, `mimeType`). Use it to share or upload the file yourself. Accepts `onProgress` and an `AbortSignal`. |
 | `openLocalFile(file)` | Opens a `LocalFile` in the default app. |
 | `deleteTemporaryFile(file)` | Deletes a file this package downloaded. |
-| `clearCache()` | Deletes everything this package has downloaded. |
+| `clearCache()` | Deletes the temporary downloads. Offline copies are kept. |
+| `getOfflineFile(key)` | Returns the saved copy for a key (the link, unless you gave one), or `null`. |
+| `removeOfflineFile(key)` | Deletes one saved copy. |
+| `clearOfflineFiles()` | Deletes every saved copy. |
 | `getFileExtension`, `getMimeType`, `sanitizeFileName`, `resolveViewStrategy` | The helpers the viewer uses itself. |
 
 ## Errors
@@ -110,7 +145,7 @@ Every failure is a `FileViewerError` with a `code`:
 | Code | Meaning |
 | --- | --- |
 | `INVALID_SOURCE` | No uri, or a remote link that is not https. |
-| `DOWNLOAD_FAILED` | Network failure or a non-2xx answer (`error.status` has the status). |
+| `DOWNLOAD_FAILED` | Network failure, no answer for 30 seconds, or a non-2xx answer (`error.status` has the status). |
 | `NO_APP_AVAILABLE` | The device has no app for this file type. |
 | `OPEN_FAILED` | Handing the file to the default app failed for another reason. |
 | `RENDER_FAILED` | The in-app renderer could not show the file. The viewer then offers the default app. |

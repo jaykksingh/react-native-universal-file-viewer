@@ -5,7 +5,7 @@ import type { StyleProp, ViewStyle } from 'react-native';
 
 import { FileViewerError, toFileViewerError } from './errors';
 import { deleteTemporaryFile, prepareFile } from './files';
-import type { FileSource, LocalFile } from './files';
+import type { FileSource, LocalFile, OfflineOptions } from './files';
 import { getFileKind, resolveViewStrategy } from './fileType';
 import type { ViewStrategy } from './fileType';
 import { openLocalFile } from './openFile';
@@ -48,6 +48,11 @@ export type FileViewerProps = {
   /** Overrides the type worked out from the name, the link and the server's answer. */
   mimeType?: string;
   /**
+   * Keep a copy on the device so the file can be shown again with no network.
+   * `onLoad` receives `file.isSavedCopy` when that copy is what is being shown.
+   */
+  offline?: boolean | OfflineOptions;
+  /**
    * When the file has no in-app preview, open it in the device's default app
    * straight away instead of waiting for the user to tap the button.
    * @default true
@@ -83,6 +88,7 @@ export const FileViewer = (props: FileViewerProps) => {
   const accentColor = props.accentColor ?? DEFAULT_ACCENT_COLOR;
   const labels = { ...defaultLabels, ...props.labels };
   const uri = sourceUri(source);
+  const offlineId = JSON.stringify(props.offline ?? false);
 
   const [state, setState] = useState<ViewerState>({ phase: 'preparing' });
   const [progress, setProgress] = useState<number | undefined>(undefined);
@@ -112,6 +118,7 @@ export const FileViewer = (props: FileViewerProps) => {
     prepareFile(latest.current.source, {
       fileName,
       mimeType,
+      offline: latest.current.offline,
       signal: controller.signal,
       onProgress: (fraction) => {
         if (isActive) {
@@ -151,7 +158,7 @@ export const FileViewer = (props: FileViewerProps) => {
         deleteTemporaryFile(prepared).catch(() => undefined);
       }
     };
-  }, [uri, fileName, mimeType, attempt, reportError]);
+  }, [uri, fileName, mimeType, offlineId, attempt, reportError]);
 
   const readyFile = state.phase === 'ready' ? state.file : null;
 

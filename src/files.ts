@@ -24,6 +24,30 @@ export type PrepareOptions = {
   onProgress?: (fraction: number) => void;
   /** Aborting cancels the download. */
   signal?: AbortSignal;
+  /**
+   * Keep a copy of a remote file on the device so it can be shown again with
+   * no network. `true` uses the defaults.
+   */
+  offline?: boolean | OfflineOptions;
+};
+
+export type OfflineOptions = {
+  /**
+   * What identifies the document. Defaults to the full link. Give one when the
+   * link changes between visits, as signed links do, or the saved copy is never found.
+   */
+  key?: string;
+  /**
+   * `network` (default): download a fresh copy each time and use the saved one
+   * only when the server cannot be reached. `saved`: use the saved copy when
+   * there is one, without touching the network.
+   */
+  prefer?: 'network' | 'saved';
+  /**
+   * With `prefer: 'network'`, how long the server may stay silent before the
+   * saved copy is shown instead. Defaults to 10 seconds.
+   */
+  timeoutMs?: number;
 };
 
 export type LocalFile = {
@@ -37,9 +61,13 @@ export type LocalFile = {
   mimeType?: string;
   /** True when this package downloaded the file into its cache folder. */
   isTemporary: boolean;
+  /** True when this is the copy kept for offline use, not a fresh download. */
+  isSavedCopy: boolean;
 };
 
 const CACHE_FOLDER = 'universal-file-viewer';
+const OFFLINE_FOLDER = 'universal-file-viewer-offline';
+const META_NAME = 'meta.json';
 const DOWNLOAD_NAME = 'download';
 const HTTP_OK_MIN = 200;
 const HTTP_OK_MAX = 299;
@@ -47,8 +75,16 @@ const GENERIC_MIME = 'application/octet-stream';
 const FILE_SCHEME = 'file://';
 const CONTENT_SCHEME = 'content://';
 const BASE_36 = 36;
+// Some platforms never fail a download when there is no network; they just
+// wait. A download that has shown no sign of life for this long is given up.
+const STALL_TIMEOUT_MS = 30000;
+const STALL_TIMEOUT_WITH_SAVED_COPY_MS = 10000;
 
 let downloadCount = 0;
+
+// The cache folder can be emptied by the OS at any time, so copies meant to be
+// there when the network is not live with the app's documents instead.
+const offlineRoot = () => `${ReactNativeBlobUtil.fs.dirs.DocumentDir}/${OFFLINE_FOLDER}`;
 
 const cacheRoot = () => `${ReactNativeBlobUtil.fs.dirs.CacheDir}/${CACHE_FOLDER}`;
 
@@ -113,10 +149,15 @@ const prepareLocalFile = (source: FileSource, options: PrepareOptions): LocalFil
     extension,
     mimeType: options.mimeType ?? getMimeType(`.${extension}`),
     isTemporary: false,
+    isSavedCopy: false,
   };
 };
 
-const download = async (source: FileSource, options: PrepareOptions): Promise<LocalFile> => {
+const download = async (
+  source: FileSource,
+  options: PrepareOptions,
+  stallTimeoutMs = STALL_TIMEOUT_MS,
+): Promise<LocalFile> => {
   downloadCount += 1;
   const folder = `${cacheRoot()}/${Date.now().toString(BASE_36)}-${downloadCount}`;
   const downloadPath = `${folder}/${DOWNLOAD_NAME}`;
@@ -127,18 +168,29 @@ const download = async (source: FileSource, options: PrepareOptions): Promise<Lo
     source.headers,
   );
   const { onProgress, signal } = options;
-  if (onProgress) {
-    task.progress((received, total) => {
-      const size = Number(total);
-      if (size > 0) {
-        onProgress(Number(received) / size);
-      }
-    });
-  }
+  // The awaited task below rejects when cancelled. Nothing is chained here:
+  // despite its types, cancel() returns nothing.
   const cancel = () => {
-    // The rejection is reported by the awaited task below.
-    task.cancel().catch(() => undefined);
+    task.cancel();
   };
+
+  let hasStalled = false;
+  const giveUp = () => {
+    hasStalled = true;
+    cancel();
+  };
+  let stallTimer = setTimeout(giveUp, stallTimeoutMs);
+  const restartStallTimer = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(giveUp, stallTimeoutMs);
+  };
+  task.progress((received, total) => {
+    restartStallTimer();
+    const size = Number(total);
+    if (onProgress && size > 0) {
+      onProgress(Number(received) / size);
+    }
+  });
   signal?.addEventListener('abort', cancel);
 
   try {
@@ -173,13 +225,133 @@ const download = async (source: FileSource, options: PrepareOptions): Promise<Lo
       extension,
       mimeType: options.mimeType ?? getMimeType(`.${extension}`) ?? serverMimeType,
       isTemporary: true,
+      isSavedCopy: false,
     };
   } catch (error) {
     // Nothing useful is left behind by a failed download; a failure to tidy up must not hide why.
     await ReactNativeBlobUtil.fs.unlink(folder).catch(() => undefined);
+    if (hasStalled) {
+      throw new FileViewerError('DOWNLOAD_FAILED', 'The server did not answer in time', {
+        cause: error,
+      });
+    }
     throw toFileViewerError(error, 'DOWNLOAD_FAILED');
   } finally {
+    clearTimeout(stallTimer);
     signal?.removeEventListener('abort', cancel);
+  }
+};
+
+type SavedMeta = {
+  key: string;
+  storedName: string;
+  fileName: string;
+  extension: string;
+  mimeType?: string;
+};
+
+const HASH_SEED_A = 0xdeadbeef;
+const HASH_SEED_B = 0x41c6ce57;
+const HASH_PRIME_A = 2654435761;
+const HASH_PRIME_B = 1597334677;
+const HASH_MIX_A = 2246822507;
+const HASH_MIX_B = 3266489909;
+const HEX = 16;
+
+/**
+ * A key is a link or an id chosen by the app, and neither is safe as a folder
+ * name. This is cyrb53, a plain string hash; it protects nothing. The key is
+ * also written into the folder and checked on the way back, so two keys that
+ * hashed alike could never show one document as the other.
+ */
+const folderNameForKey = (key: string) => {
+  let a = HASH_SEED_A;
+  let b = HASH_SEED_B;
+  for (let index = 0; index < key.length; index += 1) {
+    const code = key.charCodeAt(index);
+    a = Math.imul(a ^ code, HASH_PRIME_A);
+    b = Math.imul(b ^ code, HASH_PRIME_B);
+  }
+  a = Math.imul(a ^ (a >>> 16), HASH_MIX_A) ^ Math.imul(b ^ (b >>> 13), HASH_MIX_B);
+  b = Math.imul(b ^ (b >>> 16), HASH_MIX_A) ^ Math.imul(a ^ (a >>> 13), HASH_MIX_B);
+  return `${(b >>> 0).toString(HEX)}${(a >>> 0).toString(HEX)}`;
+};
+
+const offlineFolder = (key: string) => `${offlineRoot()}/${folderNameForKey(key)}`;
+
+/** The copy kept for offline use under this key, or null when there is none. */
+export const getOfflineFile = async (key: string): Promise<LocalFile | null> => {
+  const folder = offlineFolder(key);
+  try {
+    const meta: SavedMeta = JSON.parse(
+      await ReactNativeBlobUtil.fs.readFile(`${folder}/${META_NAME}`, 'utf8'),
+    );
+    const path = `${folder}/${meta.storedName}`;
+    if (meta.key !== key || !(await ReactNativeBlobUtil.fs.exists(path))) {
+      return null;
+    }
+    return {
+      path,
+      uri: toFileUri(path),
+      fileName: meta.fileName,
+      extension: meta.extension,
+      mimeType: meta.mimeType,
+      isTemporary: false,
+      isSavedCopy: true,
+    };
+  } catch {
+    // No folder, no description or an unreadable one all mean the same: nothing usable is saved.
+    return null;
+  }
+};
+
+const saveForOffline = async (file: LocalFile, key: string): Promise<LocalFile> => {
+  const folder = offlineFolder(key);
+  const storedName = file.path.slice(file.path.lastIndexOf('/') + 1);
+  const path = `${folder}/${storedName}`;
+  const meta: SavedMeta = {
+    key,
+    storedName,
+    fileName: file.fileName,
+    extension: file.extension,
+    mimeType: file.mimeType,
+  };
+
+  // The older copy goes first; there may be none, which is not a failure.
+  await ReactNativeBlobUtil.fs.unlink(folder).catch(() => undefined);
+  await ReactNativeBlobUtil.fs.mkdir(folder);
+  await ReactNativeBlobUtil.fs.mv(file.path, path);
+  await ReactNativeBlobUtil.fs.writeFile(`${folder}/${META_NAME}`, JSON.stringify(meta), 'utf8');
+  // The download's own folder is empty now; leaving it behind costs nothing if this fails.
+  await deleteTemporaryFile(file).catch(() => undefined);
+
+  return { ...file, path, uri: toFileUri(path), isTemporary: false };
+};
+
+const downloadKeepingCopy = async (
+  source: FileSource,
+  options: PrepareOptions,
+  offline: OfflineOptions,
+): Promise<LocalFile> => {
+  const key = offline.key ?? source.uri;
+  const saved = await getOfflineFile(key);
+  if (saved && offline.prefer === 'saved') {
+    return saved;
+  }
+  // With a copy to fall back on there is no reason to keep the user waiting long.
+  const stallTimeoutMs = saved
+    ? offline.timeoutMs ?? STALL_TIMEOUT_WITH_SAVED_COPY_MS
+    : STALL_TIMEOUT_MS;
+  try {
+    return await saveForOffline(await download(source, options, stallTimeoutMs), key);
+  } catch (error) {
+    const viewerError = toFileViewerError(error, 'DOWNLOAD_FAILED');
+    // A status means the server was reached and refused, for example because
+    // the document was removed. Only an unreachable server falls back to the copy.
+    if (saved && viewerError.status === undefined) {
+      return saved;
+    }
+    throw viewerError;
   }
 };
 
@@ -187,7 +359,8 @@ const download = async (source: FileSource, options: PrepareOptions): Promise<Lo
  * Makes the file available on the device. A local file is described as it is;
  * a remote one is downloaded into the app's cache folder first, so signed,
  * short-lived and header-protected links all work and no third-party viewer
- * is ever handed the link.
+ * is ever handed the link. With `offline`, a copy is also kept for when there
+ * is no network.
  */
 export const prepareFile = async (
   source: FileSource | string,
@@ -204,7 +377,11 @@ export const prepareFile = async (
   if (!isHttpsUrl(uri)) {
     throw new FileViewerError('INVALID_SOURCE', 'Only https links and local files can be opened');
   }
-  return download({ ...normalized, uri }, options);
+  const remote = { ...normalized, uri };
+  if (!options.offline) {
+    return download(remote, options);
+  }
+  return downloadKeepingCopy(remote, options, options.offline === true ? {} : options.offline);
 };
 
 /** Removes a file this package downloaded. Does nothing for a file it did not download. */
@@ -219,4 +396,14 @@ export const deleteTemporaryFile = async (file: LocalFile): Promise<void> => {
 /** Removes every file this package has downloaded. */
 export const clearCache = async (): Promise<void> => {
   await ReactNativeBlobUtil.fs.unlink(cacheRoot());
+};
+
+/** Removes the copy kept for offline use under this key. */
+export const removeOfflineFile = async (key: string): Promise<void> => {
+  await ReactNativeBlobUtil.fs.unlink(offlineFolder(key));
+};
+
+/** Removes every copy kept for offline use, for example when the user signs out. */
+export const clearOfflineFiles = async (): Promise<void> => {
+  await ReactNativeBlobUtil.fs.unlink(offlineRoot());
 };

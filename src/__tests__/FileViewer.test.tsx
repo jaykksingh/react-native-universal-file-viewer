@@ -41,7 +41,7 @@ const answer = (status: number, contentType: string) => {
   blobUtil.fetchMock.mockReturnValueOnce(
     Object.assign(
       Promise.resolve({ info: () => ({ status, headers: { 'Content-Type': contentType } }) }),
-      { progress: jest.fn(), cancel: jest.fn(() => Promise.resolve()) },
+      { progress: jest.fn(), cancel: jest.fn() },
     ),
   );
 };

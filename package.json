@@ -1,6 +1,6 @@
 {
   "name": "react-native-universal-file-viewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "View any file in React Native: images, PDFs and text in-app, Office documents in-app on iOS, and everything else handed to the device's default app.",
   "main": "./lib/module/index.js",
   "types": "./lib/typescript/index.d.ts",
@@ -99,7 +99,8 @@
   "jest": {
     "preset": "react-native",
     "modulePathIgnorePatterns": [
-      "<rootDir>/lib/"
+      "<rootDir>/lib/",
+      "<rootDir>/example/"
     ]
   }
 }

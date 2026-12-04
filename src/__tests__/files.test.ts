@@ -1,6 +1,13 @@
 import ReactNativeBlobUtil from 'react-native-blob-util';
 
-import { clearCache, deleteTemporaryFile, prepareFile } from '../files';
+import {
+  clearCache,
+  clearOfflineFiles,
+  deleteTemporaryFile,
+  getOfflineFile,
+  prepareFile,
+  removeOfflineFile,
+} from '../files';
 
 jest.mock('react-native-blob-util', () => {
   const fetch = jest.fn();
@@ -10,9 +17,13 @@ jest.mock('react-native-blob-util', () => {
       fetchMock: fetch,
       config: jest.fn(() => ({ fetch })),
       fs: {
-        dirs: { CacheDir: '/cache' },
+        dirs: { CacheDir: '/cache', DocumentDir: '/documents' },
         mv: jest.fn(() => Promise.resolve()),
         unlink: jest.fn(() => Promise.resolve()),
+        mkdir: jest.fn(() => Promise.resolve()),
+        writeFile: jest.fn(),
+        readFile: jest.fn(),
+        exists: jest.fn(),
       },
     },
   };
@@ -21,13 +32,31 @@ jest.mock('react-native-blob-util', () => {
 const blobUtil = ReactNativeBlobUtil as unknown as {
   fetchMock: jest.Mock;
   config: jest.Mock;
-  fs: { mv: jest.Mock; unlink: jest.Mock };
+  fs: {
+    mv: jest.Mock;
+    unlink: jest.Mock;
+    mkdir: jest.Mock;
+    writeFile: jest.Mock;
+    readFile: jest.Mock;
+    exists: jest.Mock;
+  };
+};
+
+// A stand-in for the disk, so what one call saves the next one can find.
+const disk = new Map<string, string>();
+
+const offline = () => {
+  const task = Object.assign(Promise.reject(new Error('The Internet connection appears to be offline')), {
+    progress: jest.fn(),
+    cancel: jest.fn(),
+  });
+  blobUtil.fetchMock.mockReturnValueOnce(task);
 };
 
 const answer = (status: number, headers: Record<string, string> = {}) => {
   const task = Object.assign(Promise.resolve({ info: () => ({ status, headers }) }), {
     progress: jest.fn(),
-    cancel: jest.fn(() => Promise.resolve()),
+    cancel: jest.fn(),
   });
   blobUtil.fetchMock.mockReturnValueOnce(task);
   return task;
@@ -35,6 +64,15 @@ const answer = (status: number, headers: Record<string, string> = {}) => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  disk.clear();
+  blobUtil.fs.writeFile.mockImplementation((path: string, content: string) => {
+    disk.set(path, content);
+    return Promise.resolve();
+  });
+  blobUtil.fs.readFile.mockImplementation((path: string) =>
+    disk.has(path) ? Promise.resolve(disk.get(path)) : Promise.reject(new Error('ENOENT')),
+  );
+  blobUtil.fs.exists.mockImplementation(() => Promise.resolve(true));
 });
 
 describe('prepareFile with a remote link', () => {
@@ -124,7 +162,7 @@ describe('prepareFile with a remote link', () => {
   it('reports a network failure as a download failure', async () => {
     const task = Object.assign(Promise.reject(new Error('offline')), {
       progress: jest.fn(),
-      cancel: jest.fn(() => Promise.resolve()),
+      cancel: jest.fn(),
     });
     blobUtil.fetchMock.mockReturnValueOnce(task);
 
@@ -158,6 +196,7 @@ describe('prepareFile with a local file', () => {
       extension: 'jpg',
       mimeType: 'image/jpeg',
       isTemporary: false,
+      isSavedCopy: false,
     });
   });
 
@@ -177,6 +216,7 @@ describe('cleaning up', () => {
       fileName: 'a.pdf',
       extension: 'pdf',
       isTemporary: false,
+      isSavedCopy: false,
     });
     expect(blobUtil.fs.unlink).not.toHaveBeenCalled();
 
@@ -186,10 +226,154 @@ describe('cleaning up', () => {
       fileName: 'a.pdf',
       extension: 'pdf',
       isTemporary: true,
+      isSavedCopy: false,
     });
     expect(blobUtil.fs.unlink).toHaveBeenCalledWith('/cache/universal-file-viewer/abc-1');
 
     await clearCache();
     expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith('/cache/universal-file-viewer');
+  });
+});
+
+describe('offline copies', () => {
+  const link = 'https://example.com/docs/policy.pdf';
+
+  it('keeps a copy outside the cache folder and serves it when the server cannot be reached', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    const fresh = await prepareFile(link, { offline: true });
+
+    expect(fresh.path).toMatch(/^\/documents\/universal-file-viewer-offline\/[0-9a-f]+\/policy\.pdf$/);
+    expect(fresh).toMatchObject({ isTemporary: false, isSavedCopy: false });
+    expect(blobUtil.fs.mv).toHaveBeenLastCalledWith(
+      expect.stringMatching(/^\/cache\/universal-file-viewer\/[^/]+\/policy\.pdf$/),
+      fresh.path,
+    );
+
+    offline();
+    const saved = await prepareFile(link, { offline: true });
+
+    expect(saved).toMatchObject({
+      path: fresh.path,
+      fileName: 'policy.pdf',
+      extension: 'pdf',
+      mimeType: 'application/pdf',
+      isTemporary: false,
+      isSavedCopy: true,
+    });
+  });
+
+  it('fails as before when offline and nothing was saved', async () => {
+    offline();
+    await expect(prepareFile(link, { offline: true })).rejects.toMatchObject({
+      code: 'DOWNLOAD_FAILED',
+    });
+  });
+
+  it('does not show the saved copy when the server says the document is gone', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    await prepareFile(link, { offline: true });
+
+    answer(404, { 'Content-Type': 'text/html' });
+    await expect(prepareFile(link, { offline: true })).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('finds the copy by key when a signed link changes between visits', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    await prepareFile('https://dms.example.com/view?id=7&sig=AAA', {
+      fileName: 'Payslip',
+      offline: { key: 'payslip-7' },
+    });
+
+    offline();
+    const saved = await prepareFile('https://dms.example.com/view?id=7&sig=BBB', {
+      offline: { key: 'payslip-7' },
+    });
+
+    expect(saved).toMatchObject({ fileName: 'Payslip', extension: 'pdf', isSavedCopy: true });
+  });
+
+  it('skips the network entirely when the saved copy is preferred', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    await prepareFile(link, { offline: { prefer: 'saved' } });
+    expect(blobUtil.fetchMock).toHaveBeenCalledTimes(1);
+
+    const saved = await prepareFile(link, { offline: { prefer: 'saved' } });
+
+    expect(blobUtil.fetchMock).toHaveBeenCalledTimes(1);
+    expect(saved.isSavedCopy).toBe(true);
+  });
+
+  it('reports no copy when the file itself has gone missing', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    await prepareFile(link, { offline: true });
+    blobUtil.fs.exists.mockImplementation(() => Promise.resolve(false));
+
+    expect(await getOfflineFile(link)).toBeNull();
+    expect(await getOfflineFile('never-saved')).toBeNull();
+  });
+
+  it('removes one copy or all of them', async () => {
+    await removeOfflineFile(link);
+    expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith(
+      expect.stringMatching(/^\/documents\/universal-file-viewer-offline\/[0-9a-f]+$/),
+    );
+
+    await clearOfflineFiles();
+    expect(blobUtil.fs.unlink).toHaveBeenLastCalledWith('/documents/universal-file-viewer-offline');
+  });
+});
+
+describe('a download that never answers', () => {
+  const hang = () => {
+    let fail: (error: Error) => void = () => undefined;
+    const task = Object.assign(
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+      { progress: jest.fn(), cancel: jest.fn(() => fail(new Error('canceled'))) },
+    );
+    blobUtil.fetchMock.mockReturnValueOnce(task);
+    return task;
+  };
+
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('is given up after 30 seconds', async () => {
+    const task = hang();
+    const pending = prepareFile('https://example.com/a.pdf');
+    const outcome = expect(pending).rejects.toMatchObject({
+      code: 'DOWNLOAD_FAILED',
+      message: 'The server did not answer in time',
+    });
+
+    await jest.advanceTimersByTimeAsync(29000);
+    expect(task.cancel).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1000);
+    await outcome;
+  });
+
+  it('gives way to the saved copy after 10 seconds', async () => {
+    answer(200, { 'Content-Type': 'application/pdf' });
+    await prepareFile('https://example.com/a.pdf', { offline: true });
+
+    hang();
+    const pending = prepareFile('https://example.com/a.pdf', { offline: true });
+    await jest.advanceTimersByTimeAsync(10000);
+
+    expect((await pending).isSavedCopy).toBe(true);
+  });
+
+  it('keeps waiting while data is still arriving', async () => {
+    const task = hang();
+    const pending = prepareFile('https://example.com/big.pdf');
+    pending.catch(() => undefined);
+    const onData = task.progress.mock.calls[0][0];
+
+    await jest.advanceTimersByTimeAsync(25000);
+    onData(10, 100);
+    await jest.advanceTimersByTimeAsync(25000);
+
+    expect(task.cancel).not.toHaveBeenCalled();
   });
 });
